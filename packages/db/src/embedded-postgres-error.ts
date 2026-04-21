@@ -1,5 +1,5 @@
 const DEFAULT_RECENT_LOG_LIMIT = 40;
-const RECENT_LOG_SUMMARY_LINES = 8;
+const RECENT_LOG_SUMMARY_LINES = 20;
 
 function toError(error: unknown, fallbackMessage: string): Error {
   if (error instanceof Error) return error;

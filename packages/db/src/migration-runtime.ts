@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
@@ -27,6 +27,63 @@ export type MigrationConnection = {
   source: string;
   stop: () => Promise<void>;
 };
+
+function isMissingPathError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as NodeJS.ErrnoException).code === "ENOENT"
+  );
+}
+
+function looksLikeValidEmbeddedPostgresCluster(dataDir: string): boolean {
+  const pgVersionFile = path.resolve(dataDir, "PG_VERSION");
+  if (!existsSync(pgVersionFile)) return false;
+
+  const pgControlFile = path.resolve(dataDir, "global", "pg_control");
+  const postgresqlConf = path.resolve(dataDir, "postgresql.conf");
+
+  try {
+    if (!existsSync(pgControlFile)) return false;
+    if (!existsSync(postgresqlConf)) return false;
+    if (statSync(postgresqlConf).size === 0) return false;
+    return true;
+  } catch (error) {
+    if (isMissingPathError(error)) return false;
+    throw error;
+  }
+}
+
+function moveAsideEmbeddedDataDirectory(dataDir: string, reason: string): string | null {
+  if (!existsSync(dataDir)) return null;
+  const entries = readdirSync(dataDir);
+  if (entries.length === 0) return null;
+
+  const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+  const backupDir = `${dataDir}.corrupt-${timestamp}`;
+  try {
+    renameSync(dataDir, backupDir);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "EBUSY" || err.code === "EPERM") {
+      throw new Error(
+        `Embedded PostgreSQL data directory ${dataDir} appears corrupted but is locked by another process. Stop any local PostgreSQL using this directory and retry.`,
+      );
+    }
+    throw error;
+  }
+  mkdirSync(dataDir, { recursive: true });
+  process.emitWarning(
+    `Embedded PostgreSQL data dir ${dataDir} was moved to ${backupDir} (${reason}).`,
+  );
+  return backupDir;
+}
+
+function hasDirectoryEntries(dataDir: string): boolean {
+  if (!existsSync(dataDir)) return false;
+  return readdirSync(dataDir).length > 0;
+}
 
 function readRunningPostmasterPid(postmasterPidFile: string): number | null {
   if (!existsSync(postmasterPidFile)) return null;
@@ -134,26 +191,58 @@ async function ensureEmbeddedPostgresConnection(
     };
   }
 
-  const instance = new EmbeddedPostgres({
-    databaseDir: dataDir,
-    user: "paperclip",
-    password: "paperclip",
-    port: selectedPort,
-    persistent: true,
-    initdbFlags: ["--encoding=UTF8", "--locale=C", "--lc-messages=C"],
-    onLog: logBuffer.append,
-    onError: logBuffer.append,
-  });
+  if (existsSync(pgVersionFile) && !looksLikeValidEmbeddedPostgresCluster(dataDir)) {
+    moveAsideEmbeddedDataDirectory(
+      dataDir,
+      "detected a partial/invalid cluster (missing pg_control or empty postgresql.conf)",
+    );
+  } else if (!existsSync(pgVersionFile)) {
+    moveAsideEmbeddedDataDirectory(dataDir, "detected stale files before first initialization");
+  }
+
+  const createInstance = () =>
+    new EmbeddedPostgres({
+      databaseDir: dataDir,
+      user: "paperclip",
+      password: "paperclip",
+      port: selectedPort,
+      persistent: true,
+      initdbFlags: ["--encoding=UTF8", "--locale=C", "--lc-messages=C"],
+      onLog: logBuffer.append,
+      onError: logBuffer.append,
+    });
+
+  let instance = createInstance();
 
   if (!existsSync(path.resolve(dataDir, "PG_VERSION"))) {
     try {
       await instance.initialise();
     } catch (error) {
-      throw formatEmbeddedPostgresError(error, {
-        fallbackMessage:
-          `Failed to initialize embedded PostgreSQL cluster in ${dataDir} on port ${selectedPort}`,
-        recentLogs: logBuffer.getRecentLogs(),
-      });
+      const shouldRetry =
+        hasDirectoryEntries(dataDir) &&
+        !looksLikeValidEmbeddedPostgresCluster(dataDir) &&
+        !readRunningPostmasterPid(postmasterPidFile);
+
+      if (!shouldRetry) {
+        throw formatEmbeddedPostgresError(error, {
+          fallbackMessage:
+            `Failed to initialize embedded PostgreSQL cluster in ${dataDir} on port ${selectedPort}`,
+          recentLogs: logBuffer.getRecentLogs(),
+        });
+      }
+
+      moveAsideEmbeddedDataDirectory(dataDir, "retrying after failed embedded postgres bootstrap");
+      instance = createInstance();
+
+      try {
+        await instance.initialise();
+      } catch (retryError) {
+        throw formatEmbeddedPostgresError(retryError, {
+          fallbackMessage:
+            `Failed to initialize embedded PostgreSQL cluster in ${dataDir} on port ${selectedPort}`,
+          recentLogs: logBuffer.getRecentLogs(),
+        });
+      }
     }
   }
   if (existsSync(postmasterPidFile)) {
